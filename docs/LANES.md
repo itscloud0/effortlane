@@ -1,8 +1,11 @@
-# Lanes: Jev routing for Claude Code, Codex and Hermes
+# Lanes: profiles and routing for Claude Code, Codex and Hermes
 
-`lane` asks Jev which of three lanes a task needs, then starts your agent with that
-lane's model and reasoning effort. It works with Claude Code, Codex and Hermes, needs
-only the macOS system Python (3.9+), and uses your own TypeSafe/Jev key.
+`lane` picks which of three lanes a task needs, then starts your agent with that
+lane's model and reasoning effort. It works with Claude Code, Codex and Hermes and needs
+only the macOS system Python (3.9+). The lane comes from the **decider**: local rules,
+or Jev if you add your own TypeSafe/Jev key (optional). Claude Code sessions run under a
+[profile](#profiles): one named set of model, decider, subagents and cost guards that a
+trial can compare against another.
 
 | Lane | Claude Code | Codex | Hermes (openai-codex provider) |
 |---|---|---|---|
@@ -19,7 +22,7 @@ effort flag, so only its model changes; with a non-Codex provider set its models
 
 ```sh
 git clone https://github.com/itscloud0/effortlane.git && cd effortlane
-python3 lane.py install        # Jev key (hidden prompt), `lane` launcher, `claude` shell function
+python3 lane.py install        # `lane` launcher, `claude` shell function (--jev: also add a Jev key)
 lane doctor
 lane trial start               # optional: measure before you trust it
 ```
@@ -32,9 +35,18 @@ Claude's auto-updates, your settings, hooks, status line and aliases keep workin
 `claude-native` (or `command claude`) bypasses Effortlane; `lane uninstall` removes
 the function, the launcher and the runtime.
 
-The key is read from `TYPESAFE_API_KEY`, else from the Effortlane key file
+A Jev key is optional. `lane install --jev` asks for one (hidden prompt); it is read
+from `TYPESAFE_API_KEY`, else from the Effortlane key file
 (`~/.config/jev-codex-router/typesafe-api-key`, owner-only). An existing Effortlane
 install shares the same key. Every user supplies their own key; none ships with the repo.
+
+`"decider"` in `lane.json` (or per profile) says who picks the lane:
+
+| decider | picks the lane with |
+|---|---|
+| `auto` (default) | Jev when a key is set, local rules otherwise |
+| `rules` | local keyword rules only; nothing leaves the Mac |
+| `jev` | Jev; without a key `lane` refuses and the hook only logs |
 
 `install --global` instead writes the subagents and prompt hook into `~/.claude` for
 every Claude session (IDE and Desktop included), with a settings backup.
@@ -44,14 +56,15 @@ every Claude session (IDE and Desktop included), with a settings backup.
 
 Type `claude` as before. One line on stderr says what this session is:
 
-| Mode | What runs | Set with |
+| Profile | What runs | Set with |
 |---|---|---|
-| shadow (default) | your normal Claude; Jev records the lane it would pick | `claude_mode` in `lane.json` |
-| lanes | Opus main (your effort), `scout`/`builder`/`architect`, Jev delegation hints, [cost guards](#cost-guards) | `claude --effortlane-auto` |
-| trial | random per new session: control (shadow) or lanes | `lane trial start` |
+| native (default) | your normal Claude; the decider records the lane it would pick | `"profile"` in `lane.json` |
+| lanes | Opus main (your effort), `scout`/`builder`/`architect`, delegation hints, [cost guards](#cost-guards) | `claude --effortlane-auto` |
+| any of yours | see [Profiles](#profiles) | `claude --effortlane-profile=NAME` |
+| trial | random per new session: one of two profiles | `lane trial start [A B]` |
 | off | plain Claude | `claude --effortlane-off`, `claude-native` |
 
-`--continue`/`--resume <id>` keep the session's arm. `claude -p`, `--settings`,
+`--continue`/`--resume <id>` keep the session's profile. `claude -p`, `--settings`,
 `--agents` and subcommands (`claude mcp ...`, `claude update`) pass through untouched,
 and so does anything run from scripts (shell functions only exist in interactive shells).
 A `--model`/`--effort` you pass wins; such sessions are marked `manual` and left out of
@@ -121,10 +134,43 @@ Tune or disable them in `lane.json`:
 `"guards": {"reload_tokens": 200000, "subagent_model": "haiku", "explore_model": "sonnet", "compact_window": 200000}`,
 or `"guards": false`.
 
+## Profiles
+
+A profile is everything Effortlane changes in a Claude Code session, under one name.
+`lane profiles` lists them. Two are built in: `native` (changes nothing, only records)
+and `lanes` (built from `lanes_arm`, `hints` and `guards`). Add your own in `lane.json`;
+each extends another profile (`lanes` unless `extends` says otherwise) and overrides
+only the fields it names:
+
+```json
+{
+  "profiles": {
+    "sonnet-lanes": {"model": "sonnet", "effort": "medium", "description": "Sonnet main, same helpers"},
+    "guards-only": {"extends": "native", "guards": {"reload_tokens": 120000, "context_note_tokens": 100000}},
+    "offline": {"decider": "rules"}
+  },
+  "profile": "sonnet-lanes"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `model`, `effort` | main session model and effort; `null` keeps Claude's own |
+| `decider` | `auto`, `rules` or `jev` for this profile's prompt hook |
+| `hints` | one-line delegation hint for light and deep prompts |
+| `subagents` | pass the bundled `scout`/`builder`/`architect` |
+| `cost_rules` | append the short cost prompt (delegate searches, batch tool calls) |
+| `guards` | [cost guards](#cost-guards), merged into the parent's; `false` for none |
+| `description` | shown at launch and in `lane profiles` |
+
+`"profile"` sets what a plain `claude` runs outside a trial. Try one session with
+`claude --effortlane-profile=NAME`; measure it with `lane trial start lanes NAME`.
+
 ## Trial and exact metrics
 
 ```sh
-lane trial start --days 14     # each new interactive session: 50% control, 50% lanes
+lane trial start --days 14     # each new interactive session: 50% native, 50% lanes
+lane trial start lanes sonnet-lanes   # or any two profiles, baseline first
 lane trial status              # sessions and prompts per arm so far
 lane trial report              # the comparison; --json for raw numbers
 lane trial stop
@@ -147,9 +193,10 @@ What the report measures, per arm:
 - **Lines changed**: from the status line, as a sanity check of work done.
 
 The verdict compares cost per prompt with a 95% bootstrap interval over sessions and
-waits for at least 20 sessions with prompts in each arm. "Lanes save" requires the whole
-interval below zero and rework no more than 5 points worse. Jev calls are made in both
-arms (control records Jev's choice), so they cancel out of the comparison.
+waits for at least 20 sessions with prompts in each arm. "Saves" requires the whole
+interval below zero and rework no more than 5 points worse. Decider calls are made in
+both arms (the native profile records the decider's choice), so they cancel out of the
+comparison. Older trials logged the baseline as `control`; it is read as `native`.
 
 ## Use
 
@@ -181,8 +228,8 @@ model it started with. The lanes arm adds what can work inside a session:
   as the control arm and the trial measures the guards and cheaper helpers. For an
   all-Sonnet arm (cheaper, riskier) set `"lanes_arm": {"model": null}` in `lane.json`;
   it then starts on the standard lane, Sonnet at medium effort.
-- **Prompt hook** (`UserPromptSubmit`): asks Jev about each prompt (2 s timeout,
-  3 s hard limit) and adds one line of context for light or deep prompts, pointing
+- **Prompt hook** (`UserPromptSubmit`): asks the decider about each prompt (Jev: 2 s
+  timeout, 3 s hard limit) and adds one line of context for light or deep prompts, pointing
   at `scout` or `architect`. Standard prompts add nothing. Disable hints with
   `"hints": false` in `lane.json`.
 
@@ -190,6 +237,7 @@ model it started with. The lanes arm adds what can work inside a session:
 
 ## What is sent, what is logged
 
+- With decider `rules`, or `auto` without a key, nothing is sent anywhere.
 - Sent to Jev: a sanitized excerpt from `core.sanitize_task` (absolute paths, URLs,
   emails, secrets, fenced code and code appendices are redacted), the agent name and
   the three lane descriptions.

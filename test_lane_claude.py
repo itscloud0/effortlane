@@ -48,12 +48,12 @@ class LaneClaudeTest(unittest.TestCase):
 
     def test_default_mode_is_shadow_native_model_with_observer(self):
         cmd, record = self.plan(["--add-dir", "x"])
-        self.assertEqual(record["arm"], "control")
+        self.assertEqual(record["arm"], "native")
         self.assertNotIn("--model", cmd)
         self.assertNotIn("--agents", cmd)
         settings = json.loads(self.flag(cmd, "--settings"))
         hook = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]
-        self.assertTrue(hook["command"].endswith("hook --mode shadow"))
+        self.assertTrue(hook["command"].endswith("hook --profile native"))
         self.assertTrue(hook["async"])
         self.assertIn("statusline", settings["statusLine"]["command"])
         self.assertEqual(cmd[-2:], ["--add-dir", "x"])
@@ -72,7 +72,7 @@ class LaneClaudeTest(unittest.TestCase):
         self.assertEqual((agents["architect"]["model"], agents["scout"]["tools"]), ("opus", ["Read", "Grep", "Glob", "Bash"]))
         self.assertIn("Write", agents["scout"]["disallowedTools"])
         hook = json.loads(self.flag(cmd, "--settings"))["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-        self.assertTrue(hook.endswith("hook --mode auto"))
+        self.assertTrue(hook.endswith("hook --profile lanes"))
         self.assertEqual(cmd[-1], "fix the login")
         self.assertNotIn("--effortlane-auto", cmd)
 
@@ -80,8 +80,32 @@ class LaneClaudeTest(unittest.TestCase):
         lane._atomic_write(lane.state_dir() / "trial.json",
                            json.dumps({"started": time.time() - 10, "ends": time.time() + 999, "ratio": 0.5}))
         self.assertEqual(self.plan([], rng_value=0.2)[1]["arm"], "lanes")
-        self.assertEqual(self.plan([], rng_value=0.7)[1]["arm"], "control")
+        self.assertEqual(self.plan([], rng_value=0.7)[1]["arm"], "native")
         self.assertEqual(self.plan([], rng_value=0.2)[1]["mode"], "trial")
+
+    def test_trial_between_user_profiles(self):
+        self.config["profiles"] = {"cheap": {"model": "sonnet", "cost_rules": False}}
+        with mock.patch.object(lane, "load_config", return_value=self.config), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(lane_claude.trial_start(7, ("lanes", "cheap")), 0)
+            self.assertEqual(lane_claude.trial_start(7, ("lanes", "nope")), 2)
+            self.assertEqual(lane_claude.trial_start(7, ("auto", "lanes")), 2)  # same profile twice
+        self.assertEqual(lane_claude.trial_arms(), ("lanes", "cheap"))
+        cmd, record = self.plan([], rng_value=0.2)
+        self.assertEqual((record["arm"], self.flag(cmd, "--model")), ("cheap", "sonnet"))
+        self.assertNotIn("--append-system-prompt", cmd)
+        self.assertIn("--agents", cmd)
+        self.assertEqual(self.plan([], rng_value=0.7)[1]["arm"], "lanes")
+
+    def test_profile_flag_and_config_choose_the_profile(self):
+        self.config["profiles"] = {"cheap": {"model": "sonnet"}}
+        for args in (["--effortlane-profile", "cheap", "hi"], ["--effortlane-profile=cheap", "hi"]):
+            cmd, record = self.plan(args)
+            self.assertEqual((record["arm"], self.flag(cmd, "--model"), cmd[-1]), ("cheap", "sonnet", "hi"))
+            self.assertFalse(any(a.startswith("--effortlane") for a in cmd))
+        self.config["profile"] = "cheap"
+        self.assertEqual(self.plan([])[1]["arm"], "cheap")
+        with self.assertRaises(ValueError):
+            self.plan(["--effortlane-profile=nope"])
 
     def test_manual_model_is_kept_and_excluded(self):
         cmd, record = self.plan(["--effortlane-auto", "--model", "opus"])
@@ -115,6 +139,11 @@ class LaneClaudeTest(unittest.TestCase):
                 mock.patch("sys.stderr", io.StringIO()):
             lane_claude.wrap(["--effortlane-auto", "hi"])
         execv.assert_called_once_with("/bin/claude", ["claude", "hi"])
+        with mock.patch.object(lane_claude, "plan_launch", side_effect=RuntimeError), \
+                mock.patch("shutil.which", return_value="/bin/claude"), mock.patch("os.execv") as execv, \
+                mock.patch("sys.stderr", io.StringIO()):
+            lane_claude.wrap(["--effortlane-profile", "x", "hi"])
+        execv.assert_called_once_with("/bin/claude", ["claude", "hi"])
 
     # --- status line ---------------------------------------------------------------
 
@@ -131,7 +160,7 @@ class LaneClaudeTest(unittest.TestCase):
         rows = list(lane_claude._rows("statusline.jsonl"))
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["h5"], rows[0]["d7"], rows[0]["cost_usd"]), (12.5, 40.0, 0.5))
-        self.assertEqual(lane_claude.settings_json("auto")["statusLine"]["padding"], 1)
+        self.assertEqual(lane_claude.settings_json("lanes")["statusLine"]["padding"], 1)
 
     def test_statusline_survives_garbage(self):
         out = io.StringIO()
@@ -178,7 +207,7 @@ class LaneClaudeTest(unittest.TestCase):
         with mock.patch("sys.stdout", out):
             lane_claude.report(as_json=True)
         data = json.loads(out.getvalue())
-        self.assertEqual(data["summary"]["control"]["sessions"], 1)
+        self.assertEqual(data["summary"]["native"]["sessions"], 1)  # "control" rows from older trials
         self.assertEqual(data["summary"]["lanes"]["cost_usd"], round(2 * 1.0 + 0.05, 4))
         self.assertEqual(data["verdict"], "not enough data")
 
@@ -190,7 +219,7 @@ class LaneClaudeTest(unittest.TestCase):
         with mock.patch("sys.stdout", out):
             lane_claude.report(as_json=True)
         data = json.loads(out.getvalue())
-        self.assertTrue(data["verdict"].startswith("lanes SAVE"))
+        self.assertTrue(data["verdict"].startswith("lanes SAVES vs native"))
         point, low, high = data["cost_per_prompt_change"]
         self.assertLess(high, 0)
         self.assertAlmostEqual(point, -0.48, places=1)
@@ -207,7 +236,7 @@ class LaneClaudeTest(unittest.TestCase):
             for session, h5, ts in rows:
                 handle.write(json.dumps({"session": session, "h5": h5, "d7": h5, "ts": ts}) + "\n")
         limits = lane_claude.collect(0)["limits"]
-        self.assertEqual(limits["control"]["h5"], 4)  # 10 -> 14 only; 14 -> 18 had lanes activity between
+        self.assertEqual(limits["native"]["h5"], 4)  # 10 -> 14 only; 14 -> 18 had lanes activity between
         self.assertEqual(limits["lanes"]["h5"], 1)
 
 

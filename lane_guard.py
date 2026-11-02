@@ -1,4 +1,4 @@
-"""Cost guards for the lanes arm of a Claude Code session.
+"""Cost guards for Claude Code profiles (the built-in `lanes` profile has them all on).
 
 reload    The first prompt after the prompt cache expired re-sends the whole history at
           full input price. Above a size threshold, block that prompt once and say what it
@@ -155,7 +155,7 @@ def context_note(event: dict, config: dict) -> str | None:
             f"{fresh // 1000}k (~{max(2, round(tokens / fresh))}x cheaper)")
 
 
-def pretool(stdin=None, stdout=None) -> int:
+def pretool(stdin=None, stdout=None, profile_name: str = "lanes") -> int:
     """PreToolUse hook for Agent/Task: default a generic subagent to a cheaper model."""
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
     try:
@@ -163,7 +163,7 @@ def pretool(stdin=None, stdout=None) -> int:
         tool_input = event.get("tool_input")
         if event.get("tool_name") not in ("Agent", "Task") or not isinstance(tool_input, dict):
             return 0
-        guards = settings(lane.load_config())
+        guards = settings({"guards": lane.profile(lane.load_config(), profile_name)["guards"]})
         kind = str(tool_input.get("subagent_type") or "")
         model = guards.get("explore_model") if kind == "Explore" else \
             guards.get("subagent_model") if kind in GENERIC_AGENTS else None

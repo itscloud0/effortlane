@@ -36,12 +36,13 @@ The goal: **less subscription allowance per correctly completed task**. A cheap 
 
 ## Lanes: route Claude Code, Codex and Hermes
 
-Jev picks a **light, standard or deep** lane for each task; your agent runs on that lane's model and effort. Type `claude` as usual: Effortlane comes along without touching `~/.claude`. Uses your own TypeSafe/Jev key and the macOS system Python.
+A decider (local rules, or Jev with your own optional TypeSafe/Jev key) picks a **light, standard or deep** lane for each task; your agent runs on that lane's model and effort. Type `claude` as usual: Effortlane comes along without touching `~/.claude`, under a named **profile** (model, decider, subagents, cost guards) that you can tune and A/B-test. Needs only the macOS system Python.
 
 ```sh
 git clone https://github.com/itscloud0/effortlane.git && cd effortlane
-python3 lane.py install        # key prompt, `lane`, seamless `claude`
-lane trial start               # 14 days: each new session is control or lanes at random
+python3 lane.py install        # `lane`, seamless `claude` (--jev adds an optional Jev key)
+lane profiles                  # native, lanes and your own profiles
+lane trial start               # 14 days: each new session is native or lanes at random (or any two profiles)
 claude                         # as always
 lane trial report              # exact tokens, cost, limit % and rework per arm, with a verdict
 lane xray                      # where your tokens go and which lever would cut them
@@ -54,7 +55,7 @@ lane codex "rename getUser to fetchUser"   # Codex and Hermes: per-launch lanes
 | standard | Sonnet · medium | Terra · medium | Terra |
 | deep | Opus · high | Sol · high | Sol |
 
-A Claude session can't switch models mid-session, so the lanes arm keeps Opus as the main model and saves around it: generic subagents on Sonnet, search on Haiku, `scout` (Haiku), `builder` (Sonnet) and `architect` (Opus) subagents with Jev hints, and [cost guards](docs/LANES.md#cost-guards). Set `"lanes_arm": {"model": null}` for an all-Sonnet arm. `claude-native` bypasses everything; native `--model`/`--effort` always win; if Jev is unreachable, local rules pick the lane. [Lanes guide](docs/LANES.md)
+A Claude session can't switch models mid-session, so the lanes arm keeps Opus as the main model and saves around it: generic subagents on Sonnet, search on Haiku, `scout` (Haiku), `builder` (Sonnet) and `architect` (Opus) subagents with delegation hints, and [cost guards](docs/LANES.md#cost-guards). Define your own [profiles](docs/LANES.md#profiles) in `lane.json` and compare any two with `lane trial start A B`. `claude-native` bypasses everything; native `--model`/`--effort` always win; if Jev is unreachable, local rules pick the lane. [Lanes guide](docs/LANES.md)
 
 ## Codex Auto and Shadow
 

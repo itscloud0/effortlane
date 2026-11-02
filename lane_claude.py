@@ -4,10 +4,11 @@
 which execs the real Claude Code with the lane harness injected through its own
 `--settings` and `--agents` flags. Nothing under ~/.claude is edited.
 
-Trial arms, assigned per new session:
-  control  your normal Claude setup; Jev only records what it would pick
-  lanes    Opus main (configurable), scout/builder/architect subagents, Jev delegation hints and
+Each session runs under a profile (lane.profile). Built in:
+  native   your normal Claude setup; the decider only records what it would pick
+  lanes    Opus main (configurable), scout/builder/architect subagents, delegation hints and
            the lane_guard cost guards (expired-cache reload warning, cheaper subagents, context-size note)
+A trial assigns one of two profiles (native vs lanes by default) to each new session at random.
 
 The report joins sessions to Claude Code transcripts for exact per-request token
 usage (subagents included), prices it per model, and adds the account 5h/7d limit
@@ -32,10 +33,11 @@ from typing import Any, Iterable
 
 import lane
 
-ARMS = ("control", "lanes")
-MODES = ("trial", "lanes", "shadow", "off")
+DEFAULT_ARMS = ("native", "lanes")
+MODES = {"trial": "trial", "lanes": "lanes", "shadow": "native", "off": "off"}  # claude_mode values
 MODE_FLAGS = {"--effortlane-trial": "trial", "--effortlane-auto": "lanes",
-              "--effortlane-shadow": "shadow", "--effortlane-off": "off"}
+              "--effortlane-shadow": "native", "--effortlane-off": "off"}
+PROFILE_FLAG = "--effortlane-profile"
 SUBCOMMANDS = {"mcp", "config", "update", "upgrade", "doctor", "install", "setup-token",
                "migrate-installer", "plugin", "plugins", "agents", "auth", "remote-control"}
 PASSTHROUGH = {"-v", "--version", "-h", "--help", "-p", "--print", "--settings", "--agents"}
@@ -106,11 +108,33 @@ def trial_active(now: float | None = None) -> bool:
     return bool(data.get("started")) and not data.get("stopped") and now < data.get("ends", 0)
 
 
-def trial_start(days: float) -> int:
+def trial_arms() -> tuple[str, str]:
+    """Baseline and candidate profile of the trial; older trials compared native and lanes."""
+    arms = trial().get("arms")
+    if isinstance(arms, list) and len(arms) == 2 and all(isinstance(a, str) for a in arms):
+        return arms[0], arms[1]
+    return DEFAULT_ARMS
+
+
+def arm_name(arm: Any) -> Any:
+    return lane.PROFILE_ALIASES.get(arm, arm) if isinstance(arm, str) else arm
+
+
+def trial_start(days: float, arms: tuple[str, str] = DEFAULT_ARMS) -> int:
+    config = lane.load_config()
+    try:
+        names = tuple(lane.profile(config, a)["name"] for a in arms)
+    except ValueError as error:
+        print(f"lane: {error}", file=sys.stderr)
+        return 2
+    if names[0] == names[1]:
+        print("lane: a trial needs two different profiles", file=sys.stderr)
+        return 2
     now = time.time()
-    data = {"started": now, "ends": now + days * 86400, "ratio": 0.5, "price_table": "2026-10"}
+    data = {"started": now, "ends": now + days * 86400, "ratio": 0.5, "price_table": "2026-10",
+            "arms": list(names)}
     lane._atomic_write(_state("trial.json"), json.dumps(data, indent=2) + "\n", 0o600)
-    print(f"Trial running for {days:g} days. Each new `claude` session is randomly control or lanes.\n"
+    print(f"Trial running for {days:g} days. Each new `claude` session is randomly {names[0]} or {names[1]}.\n"
           "`lane trial status` any time; `lane trial report` for the numbers.")
     return 0
 
@@ -134,31 +158,58 @@ def trial_status() -> int:
     fmt = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))  # noqa: E731
     state = "running" if trial_active() else "finished"
     print(f"Trial {state}: {fmt(data['started'])} -> {fmt(data.get('stopped') or data['ends'])}")
-    counts = {arm: [0, 0] for arm in ARMS + ("manual", "unassigned")}
+    pair = trial_arms()
+    counts = {arm: [0, 0] for arm in pair + ("manual", "unassigned")}
     arms = {}
     for row in _rows("sessions.jsonl"):
-        if row.get("ts", 0) >= data["started"] and not row.get("resumed") and row.get("arm") in counts:
-            counts[row["arm"]][0] += 1
-            arms[row.get("session")] = row["arm"]
+        arm = arm_name(row.get("arm"))
+        if row.get("ts", 0) >= data["started"] and not row.get("resumed") and arm in counts:
+            counts[arm][0] += 1
+            arms[row.get("session")] = arm
     for row in _rows("routes.jsonl"):
         if row.get("event") == "hook" and row.get("session") in arms:
             counts[arms[row["session"]]][1] += 1
     for arm, (sessions, prompts) in counts.items():
         if sessions:
             print(f"  {arm:<11} {sessions:>4} sessions {prompts:>6} prompts")
-    need = max(0, MIN_SESSIONS - min(counts["control"][0], counts["lanes"][0]))
+    need = max(0, MIN_SESSIONS - min(counts[pair[0]][0], counts[pair[1]][0]))
     print(f"  {'about ' + str(need) + ' more sessions per arm before a verdict' if need else 'enough sessions for a verdict'}"
           " - `lane trial report`")
     return 0
 
 
 def resolve_mode(flag: str | None, config: dict) -> str:
+    """"trial", "off" or the profile name a new session runs under."""
     if flag:
         return flag
     if trial_active():
         return "trial"
-    mode = config.get("claude_mode", "shadow")
-    return mode if mode in MODES else "shadow"
+    if config.get("profile"):
+        return config["profile"]
+    return MODES.get(config.get("claude_mode", "shadow"), "native")
+
+
+def resolve_profile(flag: str | None, config: dict) -> str | None:
+    """What a plain `claude` runs: a profile name, "trial", or None when Effortlane is off."""
+    mode = resolve_mode(flag, config)
+    return None if mode == "off" else mode
+
+
+def split_flags(args: list[str]) -> tuple[str | None, list[str]]:
+    """Effortlane's own launch flags, removed from the arguments passed to Claude."""
+    flag, rest, i = None, [], 0
+    while i < len(args):
+        arg = args[i]
+        if arg in MODE_FLAGS:
+            flag = MODE_FLAGS[arg]
+        elif arg == PROFILE_FLAG and i + 1 < len(args):
+            flag, i = args[i + 1], i + 1
+        elif arg.startswith(PROFILE_FLAG + "="):
+            flag = arg.partition("=")[2]
+        else:
+            rest.append(arg)
+        i += 1
+    return flag, rest
 
 
 # --- launch --------------------------------------------------------------------------
@@ -203,20 +254,22 @@ DELEGATION = ("Cost rules from Effortlane. Every step re-sends this whole conver
               "files, and filter long command output (tail, grep) before it lands here.")
 
 
-def settings_json(mode: str, config: dict | None = None) -> dict:
+def settings_json(profile_name: str, config: dict | None = None) -> dict:
+    active = lane.profile(config or lane.load_config(), profile_name)
+    name = shlex.quote(active["name"])
     command = f"{shlex.quote(_python())} {shlex.quote(_lane_path())}"
-    hook = {"type": "command", "command": f"{command} hook --mode {mode}", "timeout": 5}
-    if mode == "shadow":
+    hook = {"type": "command", "command": f"{command} hook --profile {name}", "timeout": 5}
+    if lane.passive(active):
         hook["async"] = True  # recording only: never delay the prompt
+    guards = active["guards"]
     settings: dict[str, Any] = {
         "hooks": {"UserPromptSubmit": [{"hooks": [hook]}]},
         "statusLine": {"type": "command", "command": f"{command} statusline"
-                       + (" --mode auto" if mode == "auto" else "")},
+                       + (f" --profile {name}" if guards.get("context_note_tokens") else "")},
     }
-    guards = (config or lane.load_config()).get("guards") or {}
-    if mode == "auto" and (guards.get("subagent_model") or guards.get("explore_model")):
+    if guards.get("subagent_model") or guards.get("explore_model"):
         settings["hooks"]["PreToolUse"] = [{"matcher": "Agent|Task", "hooks": [
-            {"type": "command", "command": f"{command} pretool", "timeout": 5}]}]
+            {"type": "command", "command": f"{command} pretool --profile {name}", "timeout": 5}]}]
     user = _user_statusline()
     if isinstance(user, dict) and "padding" in user:
         settings["statusLine"]["padding"] = user["padding"]
@@ -250,13 +303,7 @@ def arm_of(session: str) -> str | None:
 
 def plan_launch(args: list[str], config: dict, cwd: str, rng: random.Random | None = None) -> tuple[list[str], dict | None]:
     """Return the claude argv to exec and the session record to log (None: plain native)."""
-    flag = None
-    rest = []
-    for arg in args:
-        if arg in MODE_FLAGS:
-            flag = MODE_FLAGS[arg]
-        else:
-            rest.append(arg)
+    flag, rest = split_flags(args)
     mode = resolve_mode(flag, config)
     if mode == "off" or (rest and rest[0] in SUBCOMMANDS) or any(a.split("=")[0] in PASSTHROUGH for a in rest):
         return ["claude"] + rest, None
@@ -266,40 +313,41 @@ def plan_launch(args: list[str], config: dict, cwd: str, rng: random.Random | No
         (rest[i + 1] for i, a in enumerate(rest[:-1]) if a == "--session-id"), None)
     if resuming:
         session = resumed_session(rest, cwd)
-        arm = (arm_of(session) if session else None) or "unassigned"
+        arm = arm_name(arm_of(session) if session else None) or "unassigned"
     elif mode == "trial":
-        arm = "lanes" if (rng or random.SystemRandom()).random() < trial().get("ratio", 0.5) else "control"
+        a, b = trial_arms()
+        arm = b if (rng or random.SystemRandom()).random() < trial().get("ratio", 0.5) else a
     else:
-        arm = "lanes" if mode == "lanes" else "control"
-    if manual and arm in ARMS and not resuming:
+        arm = lane.profile(config, mode)["name"]  # an unknown profile stops here, before any log
+    if manual and not resuming:
         arm = "manual"
+    try:
+        active = lane.profile(config, arm)
+    except ValueError:  # manual, unassigned, or a resumed session whose profile is gone
+        active = lane.profile(config, "native")
     cmd = ["claude"]
     if not resuming and session is None:
         session = str(uuid.uuid4())
         cmd += ["--session-id", session]
-    if arm == "lanes":
-        main = config.get("lanes_arm") or {}
-        model, effort = (main["model"], main.get("effort")) if main.get("model") else \
-            lane.choose("claude", "standard", config)
-        if not manual:
-            cmd += ["--model", model, "--effort", effort] if effort else ["--model", model]
+    if active["model"] and not manual:
+        cmd += ["--model", active["model"]] + (["--effort", active["effort"]] if active["effort"] else [])
+    if active["subagents"]:
         cmd += ["--agents", json.dumps(agents_json(), separators=(",", ":"))]
-        if not any(a.startswith("--append-system-prompt") or a.startswith("--system-prompt") for a in rest):
-            cmd += ["--append-system-prompt", DELEGATION]
-        window = (config.get("guards") or {}).get("compact_window")
-        if isinstance(window, int) and window > 0 and not any(a.startswith("--autocompact") for a in rest):
-            cmd += ["--autocompact", str(window)]
-    mode_name = "auto" if arm == "lanes" else "shadow"
-    cmd += ["--settings", json.dumps(settings_json(mode_name, config), separators=(",", ":"))]
-    record = {"event": "session", "arm": arm, "mode": mode, "resumed": resuming,
+    if active["cost_rules"] and not any(a.startswith("--append-system-prompt") or a.startswith("--system-prompt")
+                                        for a in rest):
+        cmd += ["--append-system-prompt", DELEGATION]
+    window = active["guards"].get("compact_window")
+    if isinstance(window, int) and window > 0 and not any(a.startswith("--autocompact") for a in rest):
+        cmd += ["--autocompact", str(window)]
+    cmd += ["--settings", json.dumps(settings_json(active["name"], config), separators=(",", ":"))]
+    record = {"event": "session", "arm": arm, "profile": active["name"],
+              "mode": "trial" if mode == "trial" else "profile", "resumed": resuming,
               "session": session_hash(session) if session else None,
               "model": cmd[cmd.index("--model") + 1] if "--model" in cmd else "native"}
     return cmd + rest, record
 
 
-ARM_NOTE = {"control": "your normal setup (Jev records only)",
-            "lanes": "Opus main + Sonnet/Haiku helpers + Jev hints + cost guards",
-            "manual": "your --model/--effort; excluded from the comparison",
+ARM_NOTE = {"manual": "your --model/--effort; excluded from the comparison",
             "unassigned": "resumed session from before the trial; not counted"}
 
 
@@ -312,15 +360,18 @@ def wrap(args: list[str]) -> int:
     try:
         cmd, record = plan_launch(args, config, os.getcwd())
     except Exception as error:  # never stand between the user and Claude
-        print(f"effortlane: launch planning failed ({type(error).__name__}); starting native Claude.", file=sys.stderr)
-        cmd, record = ["claude"] + [a for a in args if a not in MODE_FLAGS], None
+        why = str(error) if isinstance(error, ValueError) else type(error).__name__
+        print(f"effortlane: launch planning failed ({why}); starting native Claude.", file=sys.stderr)
+        cmd, record = ["claude"] + split_flags(args)[1], None
     if record:
         _append("sessions.jsonl", record)
-        label = record["arm"] if record["mode"] == "trial" or record["arm"] in ("manual", "unassigned") else record["mode"]
-        print(f"effortlane: {label} - {ARM_NOTE.get(record['arm'], '')}", file=sys.stderr)
-        if not lane.read_key():
-            print(f"effortlane: no Jev key, so hints are off. Run `lane install` or export {lane.KEY_ENV}.",
-                  file=sys.stderr)
+        active = lane.profile(config, record["profile"])
+        note = ARM_NOTE.get(record["arm"]) or lane.describe(active)
+        print(f"effortlane: {record['arm']}{' (trial)' if record['mode'] == 'trial' else ''} - {note}",
+              file=sys.stderr)
+        if active["decider"] == "jev" and not lane.read_key():
+            print(f"effortlane: decider is \"jev\" but there is no Jev key, so hints are off. "
+                  f"Run `lane install --jev` or export {lane.KEY_ENV}.", file=sys.stderr)
         data = trial()
         if data.get("ends") and not data.get("stopped") and time.time() >= data["ends"]:
             print("effortlane: the trial period is over - run `lane trial report`, then `lane trial stop`.",
@@ -342,17 +393,18 @@ def _num(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def statusline(stdin=None, stdout=None, mode: str = "shadow") -> int:
+def statusline(stdin=None, stdout=None, profile_name: str = "native") -> int:
     """Record cost and limit counters when they change, then render the user's own status line;
-    the lanes arm adds a line about context size once a session is large."""
+    a profile with the context guard adds a line about context size once a session is large."""
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
     raw = stdin.read()
     note = None
     try:
         event = json.loads(raw)
-        if mode == "auto":
+        guards = lane.profile(lane.load_config(), profile_name)["guards"]
+        if guards:
             import lane_guard
-            note = lane_guard.context_note(event, lane.load_config())
+            note = lane_guard.context_note(event, {"guards": guards})
         session = event.get("session_id")
         if isinstance(session, str) and session:
             cost = event.get("cost") or {}
@@ -492,7 +544,7 @@ def collect(since: float) -> dict:
     sessions: dict[str, dict] = {}
     for row in _rows("sessions.jsonl"):
         if row.get("ts", 0) >= since and row.get("session") and not row.get("resumed"):
-            sessions.setdefault(row["session"], {"arm": row.get("arm"), "prompts": 0, "rework": 0,
+            sessions.setdefault(row["session"], {"arm": arm_name(row.get("arm")), "prompts": 0, "rework": 0,
                                                  "tiers": {}, "status": None, "guards": {}})
     for row in _rows("routes.jsonl"):
         s = sessions.get(row.get("session"))
@@ -515,11 +567,12 @@ def collect(since: float) -> dict:
         s["unpriced_requests"] = u.get("unpriced_requests", 0)
     # Account limit deltas attributed only between consecutive samples of one session
     # with no other session's sample in between (a solo stretch).
-    limits = {arm: {"h5": 0.0, "d7": 0.0} for arm in ARMS}
+    pair = trial_arms()
+    limits = {arm: {"h5": 0.0, "d7": 0.0} for arm in pair}
     ordered = sorted(samples, key=lambda r: r.get("ts", 0))
     for before, after in zip(ordered, ordered[1:]):
         s = sessions.get(after.get("session"))
-        if not s or before.get("session") != after.get("session") or s["arm"] not in ARMS:
+        if not s or before.get("session") != after.get("session") or s["arm"] not in pair:
             continue
         for key in ("h5", "d7"):
             if before.get(key) is not None and after.get(key) is not None and after[key] >= before[key]:
@@ -532,7 +585,8 @@ def report(days: float | None = None, as_json: bool = False) -> int:
     since = data.get("started", 0) if days is None else time.time() - days * 86400
     result = collect(since)
     sessions = result["sessions"]
-    arms = {arm: [s for s in sessions.values() if s["arm"] == arm and s["prompts"] > 0] for arm in ARMS}
+    pair = trial_arms()
+    arms = {arm: [s for s in sessions.values() if s["arm"] == arm and s["prompts"] > 0] for arm in pair}
     summary = {}
     for arm, rows in arms.items():
         prompts = sum(s["prompts"] for s in rows)
@@ -556,21 +610,22 @@ def report(days: float | None = None, as_json: bool = False) -> int:
             "unpriced_requests": sum(s["unpriced_requests"] for s in rows),
             "guards": {kind: sum(s["guards"].get(kind, 0) for s in rows) for kind in ("reload", "subagent")},
         }
-    a, b = arms["control"], arms["lanes"]
+    base, new = pair
+    a, b = arms[base], arms[new]
     verdict, cost_ci, rework_ci = "not enough data", None, None
     if len(a) >= 2 and len(b) >= 2:
         cost_ci = _bootstrap([(s["cost"], s["prompts"]) for s in a], [(s["cost"], s["prompts"]) for s in b])
         rework_ci = _diff_ci([(s["rework"], s["prompts"]) for s in a], [(s["rework"], s["prompts"]) for s in b])
     if len(a) >= MIN_SESSIONS and len(b) >= MIN_SESSIONS and cost_ci and rework_ci:
         if cost_ci[2] < 0 and rework_ci[2] <= 0.05:
-            verdict = "lanes SAVE: cheaper per prompt, rework not meaningfully worse"
+            verdict = f"{new} SAVES vs {base}: cheaper per prompt, rework not meaningfully worse"
         elif cost_ci[2] < 0:
-            verdict = "lanes are cheaper per prompt but rework may be worse - not a clean win"
+            verdict = f"{new} is cheaper per prompt than {base} but rework may be worse - not a clean win"
         elif cost_ci[1] > 0:
-            verdict = "lanes COST MORE"
+            verdict = f"{new} COSTS MORE than {base}"
         else:
             verdict = "no measurable difference yet"
-    out = {"since": since, "summary": summary, "verdict": verdict,
+    out = {"since": since, "arms": list(pair), "summary": summary, "verdict": verdict,
            "cost_per_prompt_change": cost_ci, "rework_rate_change": rework_ci,
            "min_sessions_per_arm": MIN_SESSIONS}
     if as_json:
@@ -601,20 +656,21 @@ def _print_report(out: dict) -> None:
         ("reload warnings", "guards", lambda v: str(v["reload"])),
         ("subagents moved to cheaper", "guards", lambda v: str(v["subagent"])),
     ]
-    print(f"{'':<28}{'control':>14}{'lanes':>14}")
+    base, new = out["arms"]
+    print(f"{'':<28}{base[:13]:>14}{new[:13]:>14}")
     for label, key, fmt in rows:
-        print(f"{label:<28}{fmt(s['control'][key]):>14}{fmt(s['lanes'][key]):>14}")
-    for arm in ARMS:
+        print(f"{label:<28}{fmt(s[base][key]):>14}{fmt(s[new][key]):>14}")
+    for arm in out["arms"]:
         models = ", ".join(f"{m.replace('claude-', '')} ${c:.2f}" for m, c in s[arm]["cost_by_model"].items())
         print(f"{arm} cost by model: {models or '-'}")
     if out["cost_per_prompt_change"]:
         p, lo, hi = out["cost_per_prompt_change"]
-        print(f"\nlanes vs control, cost per prompt: {_pct(p)} (95% CI {_pct(lo)} to {_pct(hi)})")
+        print(f"\n{new} vs {base}, cost per prompt: {_pct(p)} (95% CI {_pct(lo)} to {_pct(hi)})")
         p, lo, hi = out["rework_rate_change"]
-        print(f"lanes vs control, rework rate: {100 * p:+.1f} pts (95% CI {100 * lo:+.1f} to {100 * hi:+.1f})")
+        print(f"{new} vs {base}, rework rate: {100 * p:+.1f} pts (95% CI {100 * lo:+.1f} to {100 * hi:+.1f})")
     print(f"\nVerdict: {out['verdict']}")
     if "not enough" in out["verdict"]:
         print(f"Needs at least {out['min_sessions_per_arm']} sessions with prompts in each arm.")
     print("\nCost = exact transcript tokens x API list prices (subagents included); it ranks the arms,\n"
           "it is not a bill. Limit points = account 5h/7d % used during solo stretches of a session.\n"
-          "Rework = follow-up prompts like 'still broken' / 'не работает'. Jev calls are extra and equal in both arms.")
+          "Rework = follow-up prompts like 'still broken' / 'не работает'. Decider (Jev) calls are not included.")

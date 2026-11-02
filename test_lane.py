@@ -73,10 +73,21 @@ class LaneTest(unittest.TestCase):
         self.assertNotIn("/Users/me", json.dumps(body))
         self.assertEqual(body["state"]["agent"], "codex")
 
-    def test_missing_key_is_an_error_not_a_silent_local_route(self):
+    def test_without_key_auto_uses_local_rules_and_jev_decider_refuses(self):
         os.environ.pop("TYPESAFE_API_KEY")
+        client = jev_answer("light")
+        route = lane.decide("refactor the payment module for clarity", "claude", self.config(), client)
+        self.assertEqual((route.source, route.reasons[0]), ("rules", "no-key"))
+        self.assertEqual(client.calls, [])
         with self.assertRaises(lane.MissingKey):
-            lane.decide("refactor the payment module for clarity", "claude", self.config(), jev_answer("light"))
+            lane.decide("refactor the payment module for clarity", "claude", self.config(), client, "jev")
+
+    def test_rules_decider_never_calls_jev_even_with_a_key(self):
+        client = jev_answer("deep")
+        config = dict(self.config(), decider="rules")
+        route = lane.decide("rename getUser to fetchUser", "claude", config, client)
+        self.assertEqual((route.tier, route.source), ("light", "rules"))
+        self.assertEqual(client.calls, [])
 
     def test_key_file_from_effortlane_config(self):
         os.environ.pop("TYPESAFE_API_KEY")
@@ -174,8 +185,10 @@ class LaneTest(unittest.TestCase):
         self.assertEqual((row["tier"], row["source"], row["jev_input_tokens"]), ("deep", "jev", 40))
         self.assertNotIn("billing", json.dumps(row))
 
-    def test_launch_without_key_refuses_unless_tier_given(self):
+    def test_launch_with_jev_decider_and_no_key_refuses_unless_tier_given(self):
         os.environ.pop("TYPESAFE_API_KEY")
+        lane.config_path().parent.mkdir(parents=True)
+        lane.config_path().write_text(json.dumps({"decider": "jev"}))
         err = io.StringIO()
         with mock.patch("sys.stderr", err), mock.patch("os.execv") as execv:
             self.assertEqual(lane.launch("claude", self.launch_args("refactor the router module")), 2)
@@ -210,6 +223,10 @@ class LaneTest(unittest.TestCase):
     def test_hook_never_fails(self):
         os.environ.pop("TYPESAFE_API_KEY")
         self.assertIsNone(self.run_hook({"prompt": "refactor the router module"}, jev_answer("deep")))
+        self.assertEqual(self.routes()[-1]["source"], "rules")
+        lane.config_path().parent.mkdir(parents=True)
+        lane.config_path().write_text(json.dumps({"decider": "jev"}))
+        self.assertIsNone(self.run_hook({"prompt": "refactor the router module"}, jev_answer("deep")))
         self.assertEqual(self.routes()[-1]["source"], "missing_key")
         self.assertEqual(lane.hook(io.StringIO("not json"), io.StringIO()), 0)
 
@@ -217,7 +234,7 @@ class LaneTest(unittest.TestCase):
 
     def install_args(self, **kw):
         base = dict(model=None, effort=None, subagent_model=None, global_claude=True, no_shell=True,
-                    force=False, dry_run=False)
+                    force=False, dry_run=False, jev=False)
         base.update(kw)
         return argparse.Namespace(**base)
 
@@ -288,10 +305,54 @@ class LaneTest(unittest.TestCase):
     def test_hook_shadow_mode_records_without_hint_and_flags_rework(self):
         out = io.StringIO()
         event = {"prompt": "still broken, the login page не работает", "session_id": "s9"}
-        lane.hook(io.StringIO(json.dumps(event)), out, jev_answer("deep"), mode="shadow")
+        lane.hook(io.StringIO(json.dumps(event)), out, jev_answer("deep"), profile_name="native")
         self.assertEqual(out.getvalue(), "")
         row = self.routes()[-1]
-        self.assertEqual((row["tier"], row["mode"], row["rework"]), ("deep", "shadow", True))
+        self.assertEqual((row["tier"], row["mode"], row["profile"], row["rework"]),
+                         ("deep", "shadow", "native", True))
+
+    # --- profiles -----------------------------------------------------------------
+
+    def write_config(self, data):
+        lane.config_path().parent.mkdir(parents=True, exist_ok=True)
+        lane.config_path().write_text(json.dumps(data))
+        return lane.load_config()
+
+    def test_builtin_profiles_follow_the_legacy_settings(self):
+        config = self.write_config({"lanes_arm": {"model": None}, "hints": False, "guards": False})
+        lanes = lane.profile(config, "lanes")
+        self.assertEqual((lanes["model"], lanes["effort"], lanes["hints"], lanes["guards"]),
+                         ("sonnet", "medium", False, {}))
+        native = lane.profile(config, "control")  # older trial logs
+        self.assertEqual((native["name"], native["model"], native["subagents"]), ("native", None, False))
+        self.assertTrue(lane.passive(native))
+
+    def test_user_profiles_extend_and_merge_guards(self):
+        config = self.write_config({"decider": "rules", "profiles": {
+            "cheap": {"model": "sonnet", "guards": {"reload_tokens": 0}},
+            "cheaper": {"extends": "cheap", "subagents": False, "decider": "jev"},
+            "lanes": {"hints": False},
+            "loop": {"extends": "loop2"}, "loop2": {"extends": "loop"},
+            "bad": {"decider": "magic"}}})
+        cheap = lane.profile(config, "cheap")
+        self.assertEqual((cheap["model"], cheap["effort"], cheap["decider"], cheap["subagents"]),
+                         ("sonnet", None, "rules", True))
+        self.assertEqual((cheap["guards"]["reload_tokens"], cheap["guards"]["explore_model"]), (0, "haiku"))
+        cheaper = lane.profile(config, "cheaper")
+        self.assertEqual((cheaper["model"], cheaper["subagents"], cheaper["decider"]), ("sonnet", False, "jev"))
+        self.assertFalse(lane.profile(config, "lanes")["hints"])
+        for name in ("missing", "loop", "bad"):
+            with self.assertRaises(ValueError):
+                lane.profile(config, name)
+        self.assertEqual(lane.profile_names(config)[:2], ["native", "lanes"])
+
+    def test_install_does_not_ask_for_a_key_unless_asked(self):
+        os.environ.pop("TYPESAFE_API_KEY")
+        notes = []
+        with mock.patch("getpass.getpass") as ask:
+            lane.ensure_key(False, notes)
+        ask.assert_not_called()
+        self.assertIn("local rules decide", notes[0])
 
     def test_bundled_subagents_have_required_frontmatter(self):
         for path in lane.BUNDLED_AGENTS.glob("*.md"):

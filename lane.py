@@ -6,9 +6,10 @@ Jev picks a light, standard or deep lane for the task from a sanitized dossier;
 For Claude Code it also installs cheap/standard/deep subagents and a prompt hook
 that nudges delegation, since no Claude Code hook can change the running model.
 
-Requires a TypeSafe/Jev key. Local rules are used only for explicit overrides,
-privacy-filtered prompts, and when Jev is unreachable. Standard library only;
-runs on the macOS system Python 3.9.
+The decider is local rules or Jev (optional, bring your own TypeSafe/Jev key).
+Claude Code sessions run under a named profile: model, decider, subagents and cost
+guards in one place (see `lane profiles`). Standard library only; runs on the macOS
+system Python 3.9.
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ HOOK_WALL_SECONDS = 3.0
 RUNTIME_FILES = ("lane.py", "lane_claude.py", "lane_guard.py", "lane_xray.py", "core.py", "costs.py")
 TIERS = ("light", "standard", "deep")
 AGENTS = ("claude", "codex", "hermes")
+DECIDERS = ("auto", "rules", "jev")
 HERE = Path(__file__).resolve().parent
 BUNDLED_AGENTS = HERE / "harness" / "claude" / "agents"
 
@@ -72,7 +74,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # control arm, so the trial measures the guards and cheaper helpers; {"model": null}
     # falls back to the standard lane (Sonnet). A null effort keeps Claude's own default.
     "lanes_arm": {"model": "opus", "effort": None},
+    # Who picks the lane: "auto" asks Jev when a key is set and local rules otherwise,
+    # "rules" never leaves the Mac, "jev" requires a key. A profile can override it.
+    "decider": "auto",
+    # Claude Code profiles for `claude` and `lane trial`, on top of the built-in "native"
+    # (your own setup, observed only) and "lanes" (lanes_arm, hints and guards above).
+    # Each one "extends" another profile (default "lanes") and overrides its fields; see
+    # PROFILE_FIELDS.
+    "profiles": {},
+    # Profile a plain `claude` uses outside a trial; null follows claude_mode.
+    "profile": None,
 }
+# model/effort: main session (null keeps Claude's own) · decider · hints: delegation hint
+# per prompt · subagents: bundled scout/builder/architect · cost_rules: appended cost
+# prompt · guards: lane_guard settings, false for none · description: shown at launch.
+PROFILE_FIELDS = ("model", "effort", "decider", "hints", "subagents", "cost_rules", "guards", "description")
+PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
+PROFILE_ALIASES = {"control": "native", "shadow": "native", "auto": "lanes"}  # older logs and hooks
 CODEX_ROLES = ("luna", "terra", "sol", "astra")
 
 # Built-in signals. Each match adds its name to the route's reasons.
@@ -117,7 +135,7 @@ PATHLIKE = re.compile(r"(?:[\w.-]+/)+[\w.-]+\.\w{1,6}\b")
 class Route(NamedTuple):
     tier: str
     reasons: list[str]
-    source: str = "local"  # jev | override | fallback (Jev failed) | local (not sent)
+    source: str = "local"  # jev | override | fallback (Jev failed) | local (not sent) | rules
     usage: dict = {}
 
 
@@ -231,21 +249,27 @@ def _jev_usage(response: dict) -> dict:
 JevClient = Callable[[dict, float, str], dict]
 
 
-def decide(prompt: str, agent: str, config: dict, jev: JevClient | None = None) -> Route:
-    """Ask Jev for the lane. Raises MissingKey when no key is configured."""
-    import urllib.error
-    from core import Router, sanitize_task  # network stack loads only when Jev is asked
+def decide(prompt: str, agent: str, config: dict, jev: JevClient | None = None,
+           decider: str | None = None) -> Route:
+    """Pick the lane with the configured decider. Raises MissingKey only for decider "jev"."""
+    decider = decider or config.get("decider") or "auto"
     explicit = override(prompt, config["rules"])
     if explicit:
         return explicit
+    key = read_key() if decider != "rules" else None
+    if not key:
+        if decider == "jev":
+            raise MissingKey()
+        route = classify(prompt, config["rules"])
+        return route._replace(reasons=([] if decider == "rules" else ["no-key"]) + route.reasons,
+                              source="rules")
+    import urllib.error
+    from core import Router, sanitize_task  # network stack loads only when Jev is asked
     task, uncertain = sanitize_task(PASTED.sub(" ", prompt))
     if not task or uncertain or PASTED.search(prompt):
         # Never send pasted, very short or mostly-redacted input off the Mac.
         route = classify(prompt, config["rules"])
         return route._replace(reasons=["not-sent"] + route.reasons, source="local")
-    key = read_key()
-    if not key:
-        raise MissingKey()
     try:
         response = (jev or Router._post_jev)(jev_body(task, agent), JEV_TIMEOUT, key)
         choice = Router._answer(response, "lane") if isinstance(response, dict) else None
@@ -295,7 +319,86 @@ def load_config() -> dict:
         config["guards"].update(user["guards"])
     if isinstance(user.get("lanes_arm"), dict):
         config["lanes_arm"].update(user["lanes_arm"])
+    if user.get("decider") in DECIDERS:
+        config["decider"] = user["decider"]
+    if isinstance(user.get("profiles"), dict):
+        config["profiles"] = user["profiles"]
+    for key in ("profile", "claude_mode"):
+        if isinstance(user.get(key), str):
+            config[key] = user[key]
     return config
+
+
+# --- profiles ------------------------------------------------------------------------
+
+def _builtin_profiles(config: dict) -> dict[str, dict]:
+    arm = config.get("lanes_arm") or {}
+    model, effort = (arm["model"], arm.get("effort")) if arm.get("model") else choose("claude", "standard", config)
+    guards = config.get("guards") if isinstance(config.get("guards"), dict) else {}
+    return {
+        "native": {"model": None, "effort": None, "decider": config.get("decider", "auto"), "hints": False,
+                   "subagents": False, "cost_rules": False, "guards": {}, "description": None},
+        "lanes": {"model": model, "effort": effort, "decider": config.get("decider", "auto"),
+                  "hints": bool(config.get("hints")), "subagents": True, "cost_rules": True,
+                  "guards": dict(guards), "description": None},
+    }
+
+
+def profile(config: dict, name: str) -> dict:
+    """Resolved profile: every PROFILE_FIELDS key plus its name. Raises ValueError."""
+    name = PROFILE_ALIASES.get(name, name)
+    builtin = _builtin_profiles(config)
+    user = config.get("profiles") or {}
+    chain: list[dict] = []
+    current = name
+    while current not in builtin or current in user:
+        entry = user.get(current)
+        if not isinstance(entry, dict) or not PROFILE_NAME.fullmatch(current):
+            raise ValueError(f"unknown profile {current!r}; see `lane profiles`")
+        if len(chain) >= 8 or any(e is entry for e in chain):
+            raise ValueError(f"profile {name!r} extends itself")
+        chain.append(entry)
+        parent = entry.get("extends", "lanes")
+        if parent == current and current in builtin:
+            break
+        current = PROFILE_ALIASES.get(parent, parent)
+    result = dict(builtin[current]) if current in builtin else {}
+    for entry in reversed(chain):
+        for key in PROFILE_FIELDS:
+            if key not in entry:
+                continue
+            value = entry[key]
+            if key == "guards":
+                value = {} if value is False else dict(result.get("guards") or {}, **value) \
+                    if isinstance(value, dict) else result.get("guards")
+            elif key == "decider" and value not in DECIDERS:
+                raise ValueError(f"profile {name!r}: decider must be one of {', '.join(DECIDERS)}")
+            elif key in ("hints", "subagents", "cost_rules"):
+                value = bool(value)
+            result[key] = value
+    result["description"] = chain[0].get("description") if chain else None  # never inherited
+    result["name"] = name
+    return result
+
+
+def profile_names(config: dict) -> list[str]:
+    user = [n for n in (config.get("profiles") or {}) if n not in ("native", "lanes")]
+    return ["native", "lanes"] + sorted(user)
+
+
+def describe(p: dict) -> str:
+    if p.get("description"):
+        return str(p["description"])
+    guards = [k for k, v in (p.get("guards") or {}).items() if v]
+    if not (p.get("model") or p.get("subagents") or p.get("cost_rules") or p.get("hints") or guards):
+        return "your own Claude setup; the decider only records"
+    parts = [f"{p['model']} main" + (f" ({p['effort']})" if p.get("effort") else "") if p.get("model")
+             else "your default model"]
+    parts += [label for key, label in (("subagents", "scout/builder/architect"), ("cost_rules", "cost rules"),
+                                       ("hints", "hints")) if p.get(key)]
+    if guards:
+        parts.append("guards")
+    return " + ".join(parts) + f" · decider {p.get('decider', 'auto')}"
 
 
 def state_dir() -> Path:
@@ -398,8 +501,9 @@ def build_command(agent: str, model: str | None, effort: str | None, prompt: str
     return cmd
 
 
-NO_KEY = (f"lane: no TypeSafe/Jev key. Run `lane install` (hidden prompt, saved to {DEFAULT_KEY_FILE}) "
-          f"or export {KEY_ENV}. To skip Jev for one launch, pass --tier light|standard|deep.")
+NO_KEY = (f"lane: decider is \"jev\" but there is no TypeSafe/Jev key. Run `lane install --jev` (hidden "
+          f"prompt, saved to {DEFAULT_KEY_FILE}) or export {KEY_ENV}, or set \"decider\": \"auto\" in lane.json. "
+          "To skip the decider for one launch, pass --tier light|standard|deep.")
 
 
 def launch(agent: str, args: argparse.Namespace, jev: JevClient | None = None) -> int:
@@ -442,9 +546,15 @@ HINTS = {
 }
 
 
-def hook(stdin=None, stdout=None, jev: JevClient | None = None, mode: str = "auto") -> int:
-    """UserPromptSubmit hook. `shadow` records Jev's lane silently; `auto` also adds a hint
-    and blocks, once, a prompt that would reload a large expired cache. Never fails loudly."""
+def passive(p: dict) -> bool:
+    """A profile whose prompt hook only records, so it can run async."""
+    return not p.get("hints") and not (p.get("guards") or {}).get("reload_tokens")
+
+
+def hook(stdin=None, stdout=None, jev: JevClient | None = None, profile_name: str = "lanes") -> int:
+    """UserPromptSubmit hook. Records the decider's lane; a profile with guards blocks, once, a
+    prompt that would reload a large expired cache, and one with hints adds a delegation hint.
+    Never fails loudly."""
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
     try:
         event = json.load(stdin)
@@ -452,13 +562,15 @@ def hook(stdin=None, stdout=None, jev: JevClient | None = None, mode: str = "aut
         if not isinstance(prompt, str) or not prompt.strip():
             return 0
         config = load_config()
+        active = profile(config, profile_name)
         session = str(event.get("session_id") or "")
-        record = {"event": "hook", "agent": "claude", "chars": len(prompt), "mode": mode,
+        record = {"event": "hook", "agent": "claude", "chars": len(prompt), "profile": active["name"],
+                  "mode": "shadow" if passive(active) else "auto",
                   "rework": bool(REWORK.search(PASTED.sub(" ", prompt))),
                   "session": session_digest(session)}
-        if mode == "auto":
+        if active["guards"]:
             import lane_guard
-            blocked = lane_guard.reload_check(event, config)
+            blocked = lane_guard.reload_check(event, {"guards": active["guards"]})
             if blocked:
                 message, fields = blocked
                 log_route({**fields, "event": "guard", "kind": "reload", "agent": "claude",
@@ -466,24 +578,25 @@ def hook(stdin=None, stdout=None, jev: JevClient | None = None, mode: str = "aut
                 json.dump({"decision": "block", "reason": message}, stdout)
                 return 0
         try:
-            route = decide(prompt, "claude", config, jev)
+            route = decide(prompt, "claude", config, jev, active["decider"])
         except MissingKey:
             log_route(dict(record, source="missing_key"))
             return 0
         log_route({**record, **route.usage, "tier": route.tier, "source": route.source,
                    "reasons": route.reasons})
-        if mode == "auto" and config["hints"] and route.tier in HINTS:
+        if active["hints"] and route.tier in HINTS:
             json.dump({"hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
                 "additionalContext": HINTS[route.tier].format(
-                    why=", ".join(r for r in route.reasons if not r.startswith("jev")) or "Jev"),
+                    why=", ".join(r for r in route.reasons if not r.startswith("jev") and r != "no-key")
+                    or ("Jev" if route.source == "jev" else route.source)),
             }}, stdout)
     except Exception:
         pass
     return 0
 
 
-def hook_with_deadline(mode: str = "auto") -> int:
+def hook_with_deadline(profile_name: str = "lanes") -> int:
     """The hook runs on every prompt; never let a slow network hold it past the wall limit."""
     def deadline(_signum: int, _frame: Any) -> None:
         raise SystemExit(0)
@@ -491,7 +604,7 @@ def hook_with_deadline(mode: str = "auto") -> int:
     signal.signal(signal.SIGALRM, deadline)
     signal.setitimer(signal.ITIMER_REAL, HOOK_WALL_SECONDS)
     try:
-        return hook(mode=mode)
+        return hook(profile_name=profile_name)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
@@ -605,12 +718,16 @@ def _expensive_default(model: Any) -> bool:
     return name in ("best", "fable") or ("opus" in name and name != "opusplan")
 
 
-def ensure_key(dry: bool, notes: list[str]) -> None:
+def ensure_key(dry: bool, notes: list[str], ask: bool = False) -> None:
+    """The Jev key is optional: without one, local rules decide. `ask` prompts for it."""
     if read_key():
         notes.append("Jev key: found")
         return
+    if not ask:
+        notes.append("Jev key: none - local rules decide (`lane install --jev` adds one)")
+        return
     if dry or not sys.stdin.isatty():
-        notes.append(f"Jev key: MISSING - rerun `lane install` in a terminal or export {KEY_ENV}")
+        notes.append(f"Jev key: not added - rerun `lane install --jev` in a terminal or export {KEY_ENV}")
         return
     value = getpass.getpass("TypeSafe/Jev API key (input hidden): ").strip()
     if not value or len(value) > 4096 or any(c.isspace() for c in value):
@@ -656,7 +773,7 @@ def install(args: argparse.Namespace) -> int:
     edit_settings = args.global_claude or args.model or args.effort or args.subagent_model
     settings_path = claude_dir() / "settings.json"
     settings = _load_settings(settings_path) if edit_settings else {}  # validate before any write
-    ensure_key(dry, notes)
+    ensure_key(dry, notes, args.jev)
     if not dry:
         target = share_dir()
         if target.resolve() != HERE:
@@ -722,7 +839,8 @@ def doctor() -> int:
     settings = _load_settings(claude_dir() / "settings.json")
     rc = shell_rc()
     checks = [
-        ("Jev key", bool(read_key()), f"run `lane install` or export {KEY_ENV}"),
+        ("Jev key", bool(read_key()) or load_config()["decider"] != "jev",
+         f"decider is \"jev\": run `lane install --jev` or export {KEY_ENV}"),
         ("`claude` shell function", bool(rc and rc.exists() and SHELL_BEGIN in rc.read_text()), "run `lane install`"),
         ("installed runtime", (share_dir() / "lane.py").is_file(), "run `lane install`"),
     ]
@@ -738,10 +856,27 @@ def doctor() -> int:
     elif data:
         print("ok  trial finished - `lane trial report`")
     else:
-        print(f"--  no trial; `claude` mode: {lane_claude.resolve_mode(None, load_config())}")
+        print(f"--  no trial; `claude` profile: {lane_claude.resolve_profile(None, load_config()) or 'off'}")
+    print(f"--  decider: {load_config()['decider']}" + ("" if read_key() else " (no Jev key: local rules)"))
     if _expensive_default(settings.get("model")):
-        print(f"--  Claude's own default model is {settings['model']!r}; the control arm keeps it.")
+        print(f"--  Claude's own default model is {settings['model']!r}; the native profile keeps it.")
     return 1 if failed else 0
+
+
+def profiles_command() -> int:
+    import lane_claude
+    config = load_config()
+    current = lane_claude.resolve_profile(None, config)
+    for name in profile_names(config):
+        try:
+            p = profile(config, name)
+        except ValueError as error:
+            print(f"!! {name:<12} {error}")
+            continue
+        print(f"{'*' if name == current else ' '} {name:<12} {describe(p)}")
+    print(f"\n* = what a plain `claude` uses now. Define more under \"profiles\" in {config_path()};\n"
+          "`claude --effortlane-profile=NAME` runs one, `lane trial start A B` compares two.")
+    return 0
 
 
 def uninstall(args: argparse.Namespace) -> int:
@@ -786,10 +921,12 @@ def main(argv: list[str] | None = None) -> int:
         return lane_claude.wrap(argv[2:])
     if argv[:1] == ["pretool"]:
         import lane_guard
-        return lane_guard.pretool()
+        return lane_guard.pretool(profile_name=argv[2] if argv[1:2] == ["--profile"] and argv[2:] else "lanes")
     if argv[:1] == ["statusline"]:
         import lane_claude
-        return lane_claude.statusline(mode="auto" if argv[1:] == ["--mode", "auto"] else "shadow")
+        name = argv[2] if argv[1:2] == ["--profile"] and argv[2:] else \
+            "lanes" if argv[1:] == ["--mode", "auto"] else "native"
+        return lane_claude.statusline(profile_name=name)
     native: list[str] = []
     if "--" in argv:
         split = argv.index("--")
@@ -805,25 +942,30 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--print", action="store_true",
                        help="one-shot (claude -p, codex exec, hermes -Q -q)")
         p.add_argument("--dry-run", action="store_true", help="show the command without running it")
-    p = sub.add_parser("route", help="show which lane a task would get (asks Jev)")
+    p = sub.add_parser("route", help="show which lane a task would get (asks the decider)")
     p.add_argument("prompt", nargs="+")
     p.add_argument("--local", action="store_true", help="use only the local fallback rules")
     p = sub.add_parser("hook", help="Claude Code UserPromptSubmit hook (reads JSON on stdin)")
-    p.add_argument("--mode", choices=("auto", "shadow"), default="auto")
-    p = sub.add_parser("trial", help="randomized control-vs-lanes trial for `claude`")
+    p.add_argument("--profile", help="profile whose hints and guards apply (default lanes)")
+    p.add_argument("--mode", choices=("auto", "shadow"), help=argparse.SUPPRESS)  # hooks from older launches
+    p = sub.add_parser("trial", help="randomized trial of two profiles for `claude`")
     p.add_argument("action", choices=("start", "status", "stop", "report"))
+    p.add_argument("profiles", nargs="*", metavar="PROFILE",
+                   help="start: the two profiles to compare, baseline first (default: native lanes)")
     p.add_argument("--days", type=float, help="start: trial length (default 14); report: last N days")
     p.add_argument("--json", action="store_true", help="report: machine-readable")
     p = sub.add_parser("xray", help="where your Claude Code tokens go, and what would cut them")
     p.add_argument("--days", type=float, default=7)
     p.add_argument("--json", action="store_true")
+    sub.add_parser("profiles", help="list Claude Code profiles and what each one changes")
     sub.add_parser("doctor", help="check key, agents, hook and defaults")
     p = sub.add_parser("stats", help="lane counts from the local route log")
     p.add_argument("--days", type=float, default=7)
     p = sub.add_parser("config", help="print the effective configuration")
     p.add_argument("--write", action="store_true", help="write the defaults if no config exists")
-    p = sub.add_parser("install", help="install `lane`, the Jev key and the seamless `claude` shell function")
+    p = sub.add_parser("install", help="install `lane` and the seamless `claude` shell function")
     p.add_argument("--no-shell", action="store_true", help="skip the `claude` shell function")
+    p.add_argument("--jev", action="store_true", help="also ask for an optional TypeSafe/Jev key")
     p.add_argument("--global", dest="global_claude", action="store_true",
                    help="also put the subagents and prompt hook into ~/.claude for every Claude session")
     p.add_argument("--model", help="also set Claude's own default model (e.g. sonnet, opusplan)")
@@ -841,21 +983,23 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config()
         prompt = " ".join(args.prompt)
         try:
-            route = classify(prompt, config["rules"]) if args.local else decide(prompt, "claude", config)
+            route = decide(prompt, "claude", config, decider="rules" if args.local else None)
         except MissingKey:
             print(NO_KEY.replace("--tier light|standard|deep", "--local"), file=sys.stderr)
             return 2
-        print(f"{route.tier} via {'local' if args.local else route.source}  ({', '.join(route.reasons)})")
+        print(f"{route.tier} via {route.source}  ({', '.join(route.reasons)})")
         for agent in AGENTS:
             model, effort = choose(agent, route.tier, config)
             print(f"  {agent:<7} model={model or 'native'} effort={effort or 'native'}")
         return 0
     if args.command == "hook":
-        return hook_with_deadline(args.mode)
+        return hook_with_deadline(args.profile or PROFILE_ALIASES[args.mode or "auto"])
     if args.command == "trial":
         import lane_claude
         if args.action == "start":
-            return lane_claude.trial_start(args.days or 14)
+            if len(args.profiles) not in (0, 2):
+                parser.error("trial start takes two profiles (baseline first) or none")
+            return lane_claude.trial_start(args.days or 14, tuple(args.profiles) or ("native", "lanes"))
         if args.action == "stop":
             return lane_claude.trial_stop()
         if args.action == "report":
@@ -866,6 +1010,8 @@ def main(argv: list[str] | None = None) -> int:
         return lane_xray.xray(args.days, args.json)
     if args.command == "doctor":
         return doctor()
+    if args.command == "profiles":
+        return profiles_command()
     if args.command == "stats":
         return stats(args.days)
     if args.command == "config":

@@ -281,5 +281,5 @@ def xray(days: float = 7, as_json: bool = False) -> int:
     for i, (saving, what, how) in enumerate(sorted(levers, key=lambda x: -x[0]), 1):
         print(f"  {i}. up to {money(saving)}  {what}\n     -> {how}")
     print("\nRead locally from Claude Code transcripts; nothing is stored or sent. "
-          "`lane trial report` measures what the lanes arm actually saves.")
+          "`lane trial report` measures what a profile actually saves.")
     return 0

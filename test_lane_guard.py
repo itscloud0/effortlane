@@ -46,13 +46,13 @@ class GuardTest(unittest.TestCase):
     def write(self, rows):
         self.transcript.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
-    def prompt(self, mode="auto", now=None):
+    def prompt(self, profile="lanes", now=None):
         event = {"session_id": "s1", "prompt": "continue with the migration plan please",
                  "transcript_path": str(self.transcript)}
         out = io.StringIO()
         jev = mock.Mock(side_effect=AssertionError("Jev must not be asked for a blocked prompt"))
         with mock.patch("time.time", return_value=now or time.time()):
-            lane.hook(io.StringIO(json.dumps(event)), out, jev=jev, mode=mode)
+            lane.hook(io.StringIO(json.dumps(event)), out, jev=jev, profile_name=profile)
         return out.getvalue()
 
     # --- reload guard ----------------------------------------------------------------
@@ -80,7 +80,7 @@ class GuardTest(unittest.TestCase):
             self.write([request("a", time.time() - 7200, write=50_000)])
             self.assertEqual(self.prompt(), "")  # below the threshold
             self.write([request("a", time.time() - 7200, write=200_000)])
-            self.assertEqual(self.prompt(mode="shadow"), "")  # control arm never blocks
+            self.assertEqual(self.prompt(profile="native"), "")  # native profile never blocks
 
     def test_five_minute_cache_and_disabled_guard(self):
         self.write([request("a", time.time() - 900, write=200_000, ttl="5m")])
@@ -93,22 +93,22 @@ class GuardTest(unittest.TestCase):
 
     # --- context note --------------------------------------------------------------
 
-    def status(self, tokens, mode="auto"):
+    def status(self, tokens, profile="lanes"):
         self.write([request("a", time.time() - 600, write=40_000)])
         event = {"session_id": "s1", "transcript_path": str(self.transcript),
                  "context_window": {"total_input_tokens": tokens}}
         out = io.StringIO()
-        lane_claude.statusline(io.StringIO(json.dumps(event)), out, mode=mode)
+        lane_claude.statusline(io.StringIO(json.dumps(event)), out, profile_name=profile)
         return out.getvalue()
 
     def test_status_line_shows_context_note_in_large_lanes_sessions(self):
         self.assertEqual(self.status(280_000),
                          "effortlane: 280k re-sent every step · new task? /clear starts near 40k (~7x cheaper)")
         self.assertEqual(self.status(80_000), "")
-        self.assertEqual(self.status(280_000, mode="shadow"), "")  # control arm: untouched
-        command = lane_claude.settings_json("auto", lane.load_config())["statusLine"]["command"]
-        self.assertTrue(command.endswith("statusline --mode auto"))
-        self.assertTrue(lane_claude.settings_json("shadow")["statusLine"]["command"].endswith("statusline"))
+        self.assertEqual(self.status(280_000, profile="native"), "")  # native profile: untouched
+        command = lane_claude.settings_json("lanes", lane.load_config())["statusLine"]["command"]
+        self.assertTrue(command.endswith("statusline --profile lanes"))
+        self.assertTrue(lane_claude.settings_json("native")["statusLine"]["command"].endswith("statusline"))
 
     # --- subagent guard --------------------------------------------------------------
 
@@ -143,7 +143,7 @@ class GuardTest(unittest.TestCase):
         rng = mock.Mock(spec=random.Random)
         cmd, record = lane_claude.plan_launch(["--effortlane-auto"], config, "/w", rng)
         settings = json.loads(cmd[cmd.index("--settings") + 1])
-        self.assertTrue(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].endswith(" pretool"))
+        self.assertTrue(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].endswith(" pretool --profile lanes"))
         self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent|Task")
         self.assertIn("--append-system-prompt", cmd)
         self.assertEqual(cmd[cmd.index("--autocompact") + 1], "300000")
