@@ -4,12 +4,14 @@ reload    The first prompt after the prompt cache expired re-sends the whole his
           full input price. Above a size threshold, block that prompt once and say what it
           will cost; sending it again goes through.
 subagent  A subagent launched without its own model inherits the session's model. Give
-          general-purpose subagents Sonnet and the read-only Explore agent Haiku;
-          explicit choices and named agents are kept.
+          general-purpose subagents Sonnet (or, with subagent_lane, the model of the lane
+          the decider picks for the subagent's brief) and the read-only Explore agent
+          Haiku; explicit choices and named agents are kept.
 context   Above a size, the status line shows what every step re-sends and how much
           cheaper /clear would make a new task.
 
-All of them read only usage numbers and timestamps, never text.
+All of them read only usage numbers and timestamps, never text, except subagent_lane:
+it hands the subagent's brief to the decider, which sanitizes it like a prompt.
 """
 from __future__ import annotations
 
@@ -163,20 +165,43 @@ def pretool(stdin=None, stdout=None, profile_name: str = "lanes") -> int:
         tool_input = event.get("tool_input")
         if event.get("tool_name") not in ("Agent", "Task") or not isinstance(tool_input, dict):
             return 0
-        guards = settings({"guards": lane.profile(lane.load_config(), profile_name)["guards"]})
+        config = lane.load_config()
+        active = lane.profile(config, profile_name)
+        guards = settings({"guards": active["guards"]})
         kind = str(tool_input.get("subagent_type") or "")
-        model = guards.get("explore_model") if kind == "Explore" else \
-            guards.get("subagent_model") if kind in GENERIC_AGENTS else None
-        if not model or tool_input.get("model"):
+        if tool_input.get("model") or (kind != "Explore" and kind not in GENERIC_AGENTS):
             return 0
-        lane.log_route({"event": "guard", "kind": "subagent", "agent": "claude", "to": model,
+        fields: dict[str, Any] = {}
+        if kind == "Explore":
+            model = guards.get("explore_model")
+        else:
+            model = guards.get("subagent_model")
+            brief = tool_input.get("prompt")
+            if guards.get("subagent_lane") and isinstance(brief, str) and brief.strip():
+                model, fields = lane_model(brief, config, active, model)
+        if not model:
+            return 0
+        lane.log_route({**fields, "event": "guard", "kind": "subagent", "agent": "claude", "to": model,
                         "session": lane.session_digest(str(event.get("session_id") or ""))})
         json.dump({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "allow",
-            "permissionDecisionReason": f"effortlane: {kind or 'generic'} subagent defaults to {model}",
+            "permissionDecisionReason": f"effortlane: {kind or 'generic'} subagent "
+                                        + (f"gets the {fields['tier']} lane, {model}" if fields.get("tier")
+                                           else f"defaults to {model}"),
             "updatedInput": dict(tool_input, model=model),
         }}, stdout)
     except Exception:
         pass
     return 0
+
+
+def lane_model(brief: str, config: dict, active: dict, fallback: Any) -> tuple[Any, dict]:
+    """Model of the lane the profile's decider picks for a subagent brief, with log fields.
+    A missing Jev key or a lane without a Claude model keeps the fixed fallback."""
+    try:
+        route = lane.decide(brief, "claude-subagent", config, decider=active["decider"])
+    except lane.MissingKey:
+        return fallback, {"source": "missing_key"}
+    model = lane.choose("claude", route.tier, config)[0] or fallback
+    return model, {**route.usage, "tier": route.tier, "source": route.source, "reasons": route.reasons}

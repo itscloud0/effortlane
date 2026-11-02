@@ -29,6 +29,11 @@ class LaneClaudeTest(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        for attr, value in (("DEFAULT_KEY_FILE", self.home / "key"),
+                            ("EFFORTLANE_CONFIG", self.home / "effortlane.json")):
+            patcher = mock.patch.object(lane, attr, value)  # never the real key file
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.config = lane.load_config()
         (self.home / "claude").mkdir()
 

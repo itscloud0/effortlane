@@ -40,6 +40,11 @@ class GuardTest(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        for attr, value in (("DEFAULT_KEY_FILE", self.home / "key"),
+                            ("EFFORTLANE_CONFIG", self.home / "effortlane.json")):
+            patcher = mock.patch.object(lane, attr, value)  # never the real key file
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.addCleanup(self.temp.cleanup)
         self.transcript = self.home / "t.jsonl"
 
@@ -126,6 +131,37 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(spec["permissionDecision"], "allow")
         self.assertEqual(self.pretool({"prompt": "p"}, tool="Task")["hookSpecificOutput"]["updatedInput"]["model"],
                          "sonnet")
+
+    def config(self, data):
+        path = lane.config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+
+    def test_subagent_lane_lets_the_decider_pick_the_model(self):
+        self.config({"decider": "rules", "guards": {"subagent_lane": True}})
+        light = self.pretool({"prompt": "rename getUser to fetchUser in the api client"})["hookSpecificOutput"]
+        self.assertEqual(light["updatedInput"]["model"], "haiku")
+        self.assertIn("light lane", light["permissionDecisionReason"])
+        deep = self.pretool({"prompt": "find the root cause of the deadlock and the race condition in the "
+                                       "sync worker", "subagent_type": "general-purpose"})
+        self.assertEqual(deep["hookSpecificOutput"]["updatedInput"]["model"], "opus")
+        explore = self.pretool({"prompt": "rename x", "subagent_type": "Explore"})
+        self.assertEqual(explore["hookSpecificOutput"]["updatedInput"]["model"], "haiku")  # Explore keeps its own
+        rows = [json.loads(x) for x in (lane.state_dir() / "routes.jsonl").read_text().splitlines()]
+        self.assertEqual([(r.get("tier"), r.get("source"), r["to"]) for r in rows],
+                         [("light", "rules", "haiku"), ("deep", "rules", "opus"), (None, None, "haiku")])
+        self.assertNotIn("getUser", json.dumps(rows))
+
+    def test_subagent_lane_asks_jev_and_falls_back_without_a_key(self):
+        self.config({"decider": "jev", "guards": {"subagent_lane": True}})
+        answer = {"answers": {"lane": {"choice": "standard"}}}
+        with mock.patch("core.Router._post_jev", return_value=answer) as post:
+            out = self.pretool({"prompt": "add a unit test for the invoice total rounding"})
+        self.assertEqual(out["hookSpecificOutput"]["updatedInput"]["model"], "sonnet")
+        self.assertEqual(post.call_args[0][0]["state"]["agent"], "claude-subagent")
+        os.environ.pop("TYPESAFE_API_KEY")
+        out = self.pretool({"prompt": "rename getUser to fetchUser in the api client"})
+        self.assertEqual(out["hookSpecificOutput"]["updatedInput"]["model"], "sonnet")  # fixed subagent_model
 
     def test_explicit_model_named_agents_and_forks_are_kept(self):
         self.assertIsNone(self.pretool({"prompt": "p", "model": "opus"}))

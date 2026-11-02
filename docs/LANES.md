@@ -107,6 +107,14 @@ The lanes arm also turns on these guards:
   `Explore` agent Haiku (in one real week: general-purpose $854 on Opus vs $639 on
   Sonnet; Explore $49 on Sonnet vs $2 on Haiku). An explicit model, a named agent
   (`scout`, `architect`, your own) and forks are left alone.
+- **Subagent lanes** (off by default, `"subagent_lane": true`). A subagent starts with
+  fresh context, so choosing its model costs no cache. With this on, the profile's
+  decider reads the general-purpose subagent's brief (sanitized like a prompt; Jev or
+  local rules) and picks its lane: light Haiku, standard Sonnet, deep Opus, per
+  `tiers.claude`. Without a Jev key under decider `jev`, or past the 3 s hook limit,
+  the fixed `subagent_model` (or the inherited model) applies. Measure it against
+  plain `lanes`: `"profiles": {"routed": {"guards": {"subagent_lane": true}}}`, then
+  `lane trial start lanes routed`.
 - **Earlier compaction.** Opus 5.5 and Sonnet 5.5 have a 1M window, so a session can
   grow to 400k+ before Claude Code compacts it, and every step re-reads all of it. The
   lanes arm launches with `--autocompact 300000`. Replaying a week of real transcripts,
@@ -147,7 +155,8 @@ only the fields it names:
   "profiles": {
     "sonnet-lanes": {"model": "sonnet", "effort": "medium", "description": "Sonnet main, same helpers"},
     "guards-only": {"extends": "native", "guards": {"reload_tokens": 120000, "context_note_tokens": 100000}},
-    "offline": {"decider": "rules"}
+    "offline": {"decider": "rules"},
+    "routed": {"guards": {"subagent_lane": true}}
   },
   "profile": "sonnet-lanes"
 }

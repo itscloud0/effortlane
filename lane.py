@@ -68,8 +68,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Claude Code prompt hook: add a one-line delegation hint for light and deep prompts.
     "hints": True,
     # Lanes-arm cost guards (lane_guard.py, lane_claude.py); "guards": false turns them off.
+    # subagent_lane: let the decider pick a generic subagent's model from its brief
+    # (light Haiku, standard Sonnet, deep Opus) instead of always subagent_model.
     "guards": {"reload_tokens": 120_000, "subagent_model": "sonnet", "explore_model": "haiku",
-               "compact_window": 300_000, "context_note_tokens": 100_000},
+               "subagent_lane": False, "compact_window": 300_000, "context_note_tokens": 100_000},
     # Main model of the Claude Code lanes arm. Opus keeps the main session as strong as the
     # control arm, so the trial measures the guards and cheaper helpers; {"model": null}
     # falls back to the standard lane (Sonnet). A null effort keeps Claude's own default.
@@ -596,15 +598,16 @@ def hook(stdin=None, stdout=None, jev: JevClient | None = None, profile_name: st
     return 0
 
 
-def hook_with_deadline(profile_name: str = "lanes") -> int:
-    """The hook runs on every prompt; never let a slow network hold it past the wall limit."""
+def with_deadline(run: Callable[[], int]) -> int:
+    """Hooks run on every prompt or tool call; never let a slow network hold one past the
+    wall limit. Exiting silently lets Claude continue unchanged."""
     def deadline(_signum: int, _frame: Any) -> None:
         raise SystemExit(0)
 
     signal.signal(signal.SIGALRM, deadline)
     signal.setitimer(signal.ITIMER_REAL, HOOK_WALL_SECONDS)
     try:
-        return hook(profile_name=profile_name)
+        return run()
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
@@ -921,7 +924,8 @@ def main(argv: list[str] | None = None) -> int:
         return lane_claude.wrap(argv[2:])
     if argv[:1] == ["pretool"]:
         import lane_guard
-        return lane_guard.pretool(profile_name=argv[2] if argv[1:2] == ["--profile"] and argv[2:] else "lanes")
+        name = argv[2] if argv[1:2] == ["--profile"] and argv[2:] else "lanes"
+        return with_deadline(lambda: lane_guard.pretool(profile_name=name))
     if argv[:1] == ["statusline"]:
         import lane_claude
         name = argv[2] if argv[1:2] == ["--profile"] and argv[2:] else \
@@ -993,7 +997,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {agent:<7} model={model or 'native'} effort={effort or 'native'}")
         return 0
     if args.command == "hook":
-        return hook_with_deadline(args.profile or PROFILE_ALIASES[args.mode or "auto"])
+        name = args.profile or PROFILE_ALIASES[args.mode or "auto"]
+        return with_deadline(lambda: hook(profile_name=name))
     if args.command == "trial":
         import lane_claude
         if args.action == "start":
